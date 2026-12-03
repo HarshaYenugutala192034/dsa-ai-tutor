@@ -1,142 +1,100 @@
-﻿
-import torch
+﻿import torch
 import torch.nn as nn
 import math
-from pathlib import Path
 
 
 class MultiHeadSelfAttention(nn.Module):
+    """
+    Multi-Head Self-Attention.
 
-    def __init__(self, d_model, num_heads):
+    Input:
+        x: (batch_size, sequence_length, d_model)
+        padding_mask: (batch_size, sequence_length)
+                      True means the position is padding.
 
+    Output:
+        output: (batch_size, sequence_length, d_model)
+        attention_weights: (batch_size, num_heads, sequence_length, sequence_length)
+    """
+
+    def __init__(self, d_model=128, num_heads=4, dropout=0.1):
         super().__init__()
 
-        assert d_model % num_heads == 0, \
+        assert d_model % num_heads == 0, (
             "d_model must be divisible by num_heads"
+        )
 
         self.d_model = d_model
         self.num_heads = num_heads
-        self.d_k = d_model // num_heads
+        self.head_dim = d_model // num_heads
 
-        # Query, Key and Value projections
-        self.W_Q = nn.Linear(d_model, d_model)
-        self.W_K = nn.Linear(d_model, d_model)
-        self.W_V = nn.Linear(d_model, d_model)
+        self.query = nn.Linear(d_model, d_model)
+        self.key = nn.Linear(d_model, d_model)
+        self.value = nn.Linear(d_model, d_model)
 
-        # Output projection
-        self.W_O = nn.Linear(d_model, d_model)
+        self.output_projection = nn.Linear(d_model, d_model)
+        self.dropout = nn.Dropout(dropout)
 
-    def forward(self, X, padding_mask=None):
+    def split_heads(self, x):
+        batch_size, seq_len, _ = x.shape
 
-        batch_size, seq_len, d_model = X.shape
+        x = x.view(
+            batch_size,
+            seq_len,
+            self.num_heads,
+            self.head_dim
+        )
 
-        # 1. Generate Q, K and V
-        Q = self.W_Q(X)
-        K = self.W_K(X)
-        V = self.W_V(X)
+        return x.transpose(1, 2)
 
-        # 2. Split into multiple heads
-        Q = Q.view(
-            batch_size, seq_len, self.num_heads, self.d_k
-        ).transpose(1, 2)
+    def forward(self, x, padding_mask=None):
+        batch_size, seq_len, _ = x.shape
 
-        K = K.view(
-            batch_size, seq_len, self.num_heads, self.d_k
-        ).transpose(1, 2)
+        q = self.split_heads(self.query(x))
+        k = self.split_heads(self.key(x))
+        v = self.split_heads(self.value(x))
 
-        V = V.view(
-            batch_size, seq_len, self.num_heads, self.d_k
-        ).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1))
+        scores = scores / math.sqrt(self.head_dim)
 
-        # 3. Calculate attention scores
-        K_transposed = K.transpose(-2, -1)
-
-        attention_scores = torch.matmul(Q, K_transposed)
-
-        # 4. Scale attention scores
-        scaled_scores = attention_scores / math.sqrt(self.d_k)
-
-        # 5. Apply padding mask, if provided
         if padding_mask is not None:
+            padding_mask = padding_mask.to(device=x.device, dtype=torch.bool)
 
-            # Shape: [batch_size, 1, 1, seq_len]
-            padding_mask = padding_mask.unsqueeze(1).unsqueeze(2)
+            # True indicates padding; mask those key positions.
+            mask = padding_mask[:, None, None, :]
+            scores = scores.masked_fill(mask, torch.finfo(scores.dtype).min)
 
-            scaled_scores = scaled_scores.masked_fill(
-                padding_mask == 0,
-                float("-inf")
-            )
+        attention_weights = torch.softmax(scores, dim=-1)
+        attention_weights = self.dropout(attention_weights)
 
-        # 6. Apply Softmax
-        attention_weights = torch.softmax(
-            scaled_scores, dim=-1
-        )
+        context = torch.matmul(attention_weights, v)
 
-        # 7. Multiply attention weights by V
-        head_outputs = torch.matmul(attention_weights, V)
+        context = context.transpose(1, 2).contiguous()
+        context = context.view(batch_size, seq_len, self.d_model)
 
-        # 8. Concatenate attention heads
-        concatenated = head_outputs.transpose(1, 2).contiguous().view(
-            batch_size, seq_len, self.d_model
-        )
-
-        # 9. Final output projection
-        output = self.W_O(concatenated)
+        output = self.output_projection(context)
 
         return output, attention_weights
 
 
-# --------------------------------------------------
-# Test Multi-Head Self-Attention with Padding Mask
-# --------------------------------------------------
-
 if __name__ == "__main__":
+    torch.manual_seed(42)
 
-    BASE_DIR = Path(__file__).resolve().parent.parent
+    x = torch.randn(1, 507, 128)
 
-    EMBEDDING_FILE = (
-        BASE_DIR / "EMBEDDINGS" / "output" / "sample_embeddings.pt"
+    # Example: final 7 positions are padding.
+    padding_mask = torch.zeros(1, 507, dtype=torch.bool)
+    padding_mask[:, -7:] = True
+
+    attention = MultiHeadSelfAttention(
+        d_model=128,
+        num_heads=4
     )
 
-    all_embeddings = torch.load(
-        EMBEDDING_FILE,
-        map_location="cpu",
-        weights_only=False
-    )
+    output, weights = attention(x, padding_mask)
 
-    # Select one story for testing
-    story = all_embeddings["story_1"]
-
-    X = story["final_embeddings"].unsqueeze(0)
-
-    batch_size, seq_len, d_model = X.shape
-
-    num_heads = 4
-
-    # Create a padding mask
-    # All positions are actual tokens in this test
-    padding_mask = torch.ones(batch_size, seq_len)
-
-    # Introduce padding in the last five positions for testing
-    padding_mask[:, -5:] = 0
-
-    # Create Multi-Head Self-Attention
-    model = MultiHeadSelfAttention(d_model, num_heads)
-
-    # Forward pass with padding mask
-    output, attention_weights = model(X, padding_mask)
-
-    print("Input shape:", X.shape)
-    print("Padding mask shape:", padding_mask.shape)
-    print("Number of heads:", num_heads)
-
-    print("Attention weights shape:", attention_weights.shape)
-    print("Final output shape:", output.shape)
-
-    # Verify that padded positions receive zero attention
-    print(
-        "Attention to padded positions:",
-        attention_weights[0, 0, 0, -5:]
-    )
-
-    print("\nMulti-Head Self-Attention with Padding Mask completed.")
+    print("Input shape:", x.shape)
+    print("Number of heads:", attention.num_heads)
+    print("Attention weights shape:", weights.shape)
+    print("Output shape:", output.shape)
+    print("Multi-Head Self-Attention completed.")

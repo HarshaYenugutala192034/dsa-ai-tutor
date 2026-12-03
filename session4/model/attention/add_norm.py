@@ -1,68 +1,35 @@
-﻿
-import torch
+﻿import torch
 import torch.nn as nn
-from pathlib import Path
 
-
-# --------------------------------------------------
-# Residual Connection and Layer Normalization
-# --------------------------------------------------
 
 class AddNorm(nn.Module):
+    """
+    Residual connection followed by Layer Normalization.
 
-    def __init__(self, d_model):
+    output = LayerNorm(x + sublayer_output)
+    """
 
+    def __init__(self, d_model=128, dropout=0.1):
         super().__init__()
 
+        self.dropout = nn.Dropout(dropout)
         self.layer_norm = nn.LayerNorm(d_model)
 
-    def forward(self, X, sublayer_output):
-
-        # Residual connection
-        residual_output = X + sublayer_output
-
-        # Layer normalization
-        output = self.layer_norm(residual_output)
+    def forward(self, x, sublayer_output):
+        output = x + self.dropout(sublayer_output)
+        output = self.layer_norm(output)
 
         return output
 
 
-# --------------------------------------------------
-# Test AddNorm
-# --------------------------------------------------
-
 if __name__ == "__main__":
+    x = torch.randn(1, 507, 128)
+    sublayer_output = torch.randn(1, 507, 128)
 
-    BASE_DIR = Path(__file__).resolve().parent.parent
+    add_norm = AddNorm(d_model=128)
+    output = add_norm(x, sublayer_output)
 
-    EMBEDDING_FILE = (
-        BASE_DIR / "EMBEDDINGS" / "output" / "sample_embeddings.pt"
-    )
-
-    all_embeddings = torch.load(
-        EMBEDDING_FILE,
-        map_location="cpu",
-        weights_only=False
-    )
-
-    # Select one story for testing
-    story = all_embeddings["story_1"]
-
-    X = story["final_embeddings"].unsqueeze(0)
-
-    d_model = X.shape[-1]
-
-    # Create a sample sublayer output for testing
-    sublayer_output = torch.randn_like(X)
-
-    # Create AddNorm module
-    add_norm = AddNorm(d_model)
-
-    # Forward pass
-    output = add_norm(X, sublayer_output)
-
-    print("Input shape:", X.shape)
+    print("Input shape:", x.shape)
     print("Sublayer output shape:", sublayer_output.shape)
     print("Final output shape:", output.shape)
-
-    print("\nResidual Connection and Layer Normalization completed.")
+    print("Residual Connection and Layer Normalization completed.")
