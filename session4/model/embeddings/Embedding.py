@@ -77,28 +77,37 @@ embedding_layer = TokenAndPositionEmbedding(
     VOCAB_SIZE, D_MODEL, MAX_SEQ_LEN
 )
 
-# 8. Generate embeddings
-all_embeddings = {}
+# 8. Save the layer itself (a few MB) instead of every story's vectors
+layer_file = OUTPUT_DIR / "embedding_layer.pt"
+torch.save(
+    {
+        "state_dict": embedding_layer.state_dict(),
+        "vocab_size": VOCAB_SIZE,
+        "d_model": D_MODEL,
+        "max_seq_len": MAX_SEQ_LEN,
+    },
+    layer_file,
+)
 
-for i, story in enumerate(all_stories):
+# 9. Save embeddings for a small sample of stories, for inspection
+SAMPLE_STORIES = 50
+sample = {}
 
-    input_ids = torch.tensor(
-        story["token_ids"], dtype=torch.long
-    ).unsqueeze(0)
+for i, story in enumerate(all_stories[:SAMPLE_STORIES]):
+    input_ids = torch.tensor(story["token_ids"], dtype=torch.long).unsqueeze(0)
 
     with torch.no_grad():
         embeddings = embedding_layer(input_ids)
 
-    all_embeddings[f"story_{i+1}"] = {
+    sample[f"story_{i+1}"] = {
         "tokens": story["tokens"],
         "token_ids": story["token_ids"],
-        "final_embeddings": embeddings.squeeze(0)
+        "final_embeddings": embeddings.squeeze(0),
     }
 
-# 9. Save embeddings
-OUTPUT_FILE = OUTPUT_DIR / "all_embeddings.pt"
-torch.save(all_embeddings, OUTPUT_FILE)
+sample_file = OUTPUT_DIR / "sample_embeddings.pt"
+torch.save(sample, sample_file)
 
-print("\nEmbedding generation completed.")
+print("\nEmbedding layer saved:", layer_file.resolve())
+print("Sample embeddings saved:", sample_file.resolve())
 print("Embedding dimension:", D_MODEL)
-print("Saved at:", OUTPUT_FILE.resolve())
