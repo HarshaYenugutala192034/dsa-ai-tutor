@@ -2,104 +2,98 @@
 import torch.nn as nn
 from pathlib import Path
 
+# Imports for running this file directly from the attention folder
 from multi_head_attention1 import MultiHeadSelfAttention
+from feed_forward import FeedForward
 from add_norm import AddNorm
-from feed_forward import PositionWiseFeedForward
 
 
 class TransformerEncoderBlock(nn.Module):
-    """
-    Complete Transformer Encoder Block.
 
-    1. Multi-Head Self-Attention
-    2. First Add & Norm
-    3. Feed-Forward Network
-    4. Second Add & Norm
-    """
-
-    def __init__(
-        self,
-        d_model=128,
-        num_heads=4,
-        d_ff=512,
-        dropout=0.1
-    ):
+    def __init__(self, d_model, num_heads, d_ff, dropout_rate=0.1):
         super().__init__()
 
+        # Multi-Head Self-Attention
         self.attention = MultiHeadSelfAttention(
-            d_model=d_model,
-            num_heads=num_heads,
-            dropout=dropout
+            d_model,
+            num_heads
         )
 
-        self.add_norm1 = AddNorm(
-            d_model=d_model,
-            dropout=dropout
+        # Feed-Forward Network
+        # FeedForward accepts d_model and d_ff only
+        self.feed_forward = FeedForward(
+            d_model,
+            d_ff
         )
 
-        self.feed_forward = PositionWiseFeedForward(
-            d_model=d_model,
-            d_ff=d_ff,
-            dropout=dropout
-        )
+        # Residual Connection and Layer Normalization
+        self.add_norm1 = AddNorm(d_model)
+        self.add_norm2 = AddNorm(d_model)
 
-        self.add_norm2 = AddNorm(
-            d_model=d_model,
-            dropout=dropout
-        )
+        # Dropout layers
+        self.dropout1 = nn.Dropout(dropout_rate)
+        self.dropout2 = nn.Dropout(dropout_rate)
 
-    def forward(self, x, padding_mask=None):
+    def forward(self, X, padding_mask=None):
+
+        # 1. Multi-Head Self-Attention
         attention_output, attention_weights = self.attention(
-            x,
+            X,
             padding_mask
         )
 
-        x = self.add_norm1(x, attention_output)
+        # 2. Dropout
+        attention_output = self.dropout1(attention_output)
 
-        feed_forward_output = self.feed_forward(x)
+        # 3. Residual Connection and Layer Normalization
+        X = self.add_norm1(X, attention_output)
 
-        output = self.add_norm2(x, feed_forward_output)
+        # 4. Feed-Forward Network
+        ff_output = self.feed_forward(X)
+
+        # 5. Dropout
+        ff_output = self.dropout2(ff_output)
+
+        # 6. Residual Connection and Layer Normalization
+        output = self.add_norm2(X, ff_output)
 
         return output, attention_weights
 
 
-def find_embedding_tensor(data):
+def find_embeddings(data):
     """
-    Extract an embedding tensor from a saved tensor or dictionary.
+    Extract a tensor of embeddings from the saved sample file.
+    Supports tensor and dictionary formats.
     """
 
     if torch.is_tensor(data):
         if data.ndim == 2:
             return data.unsqueeze(0)
-
         if data.ndim == 3:
             return data
 
     if isinstance(data, dict):
-        preferred_keys = [
+
+        # Common embedding keys
+        for key in (
+            "final_embeddings",
             "sample_embeddings",
-            "embeddings",
-            "embedding",
-            "output"
-        ]
-
-        for key in preferred_keys:
+            "embeddings"
+        ):
             if key in data:
-                result = find_embedding_tensor(data[key])
-
+                result = find_embeddings(data[key])
                 if result is not None:
                     return result
 
-        for value in data.values():
-            result = find_embedding_tensor(value)
-
+        # Try the first story entry
+        if "story_1" in data:
+            result = find_embeddings(data["story_1"])
             if result is not None:
                 return result
 
-    if isinstance(data, (list, tuple)):
-        for value in data:
-            result = find_embedding_tensor(value)
-
+        # Search remaining dictionary values
+        for value in data.values():
+            result = find_embeddings(value)
             if result is not None:
                 return result
 
@@ -107,9 +101,10 @@ def find_embedding_tensor(data):
 
 
 if __name__ == "__main__":
-    torch.manual_seed(42)
 
+    # Project paths
     BASE_DIR = Path(__file__).resolve().parent.parent
+
     EMBEDDING_FILE = (
         BASE_DIR
         / "embeddings"
@@ -117,41 +112,57 @@ if __name__ == "__main__":
         / "sample_embeddings.pt"
     )
 
-    if EMBEDDING_FILE.exists():
-        saved_data = torch.load(
-            EMBEDDING_FILE,
-            map_location="cpu"
+    if not EMBEDDING_FILE.exists():
+        raise FileNotFoundError(
+            f"Embedding file not found: {EMBEDDING_FILE}"
         )
 
-        embeddings = find_embedding_tensor(saved_data)
-
-        if embeddings is None:
-            raise ValueError(
-                "Could not find a 2D or 3D embedding tensor "
-                "inside sample_embeddings.pt"
-            )
-
-        print("Loaded embeddings:", EMBEDDING_FILE)
-        print("Embedding input shape:", embeddings.shape)
-
-    else:
-        print("Sample embeddings not found.")
-        print("Running encoder with demonstration input.")
-
-        embeddings = torch.randn(1, 20, 128)
-
-    encoder = TransformerEncoderBlock(
-        d_model=128,
-        num_heads=4,
-        d_ff=512,
-        dropout=0.1
+    # Load saved embeddings
+    saved_embeddings = torch.load(
+        EMBEDDING_FILE,
+        map_location="cpu",
+        weights_only=False
     )
 
-    encoder.eval()
+    X = find_embeddings(saved_embeddings)
 
+    if X is None:
+        raise ValueError(
+            "Could not find an embedding tensor "
+            "inside sample_embeddings.pt"
+        )
+
+    print("Loaded embeddings:", EMBEDDING_FILE)
+    print("Embedding input shape:", X.shape)
+
+    # Model configuration
+    d_model = X.shape[-1]
+    num_heads = 4
+    d_ff = 4 * d_model
+
+    # Padding mask: all positions are valid in this sample
+    batch_size, seq_len, _ = X.shape
+    padding_mask = torch.ones(batch_size, seq_len)
+
+    # Create Transformer Encoder Block
+    encoder_block = TransformerEncoderBlock(
+        d_model=d_model,
+        num_heads=num_heads,
+        d_ff=d_ff,
+        dropout_rate=0.1
+    )
+
+    # Evaluation mode disables dropout
+    encoder_block.eval()
+
+    # Forward pass
     with torch.no_grad():
-        output, attention_weights = encoder(embeddings)
+        output, attention_weights = encoder_block(
+            X,
+            padding_mask
+        )
 
-    print("Attention weights shape:", attention_weights.shape)
-    print("Encoder output shape:", output.shape)
-    print("Transformer Encoder Block completed.")
+    print("Input shape:", tuple(X.shape))
+    print("Attention weights shape:", tuple(attention_weights.shape))
+    print("Encoder block output shape:", tuple(output.shape))
+    print("\nTransformer Encoder Block completed.")
