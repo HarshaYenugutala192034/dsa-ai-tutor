@@ -1,324 +1,313 @@
-﻿import json
+﻿
+import json
 import random
+import torch
+
 from pathlib import Path
-
-try:
-    import torch
-except ImportError:
-    torch = None
+from torch.utils.data import Dataset, DataLoader
+from tokenizers import Tokenizer
 
 
-class MLMDataset:
-    """
-    Loads text records from JSONL and converts them into token sequences.
+# --------------------------------------------------
+# 1. MLM Dataset
+# --------------------------------------------------
 
-    Supported text fields:
-        text, content, sentence, story, document
+class MLMDataset(Dataset):
 
-    A JSONL record may also be a plain string.
-    """
+    def __init__(
+        self,
+        data_file,
+        tokenizer,
+        max_seq_len=1177,
+        mask_probability=0.15
+    ):
 
-    def __init__(self, file_path):
-        self.file_path = Path(file_path)
+        self.max_seq_len = max_seq_len
+        self.mask_probability = mask_probability
+
+        # Retrieve special token IDs
+        self.pad_id = tokenizer.token_to_id("[PAD]")
+        self.unk_id = tokenizer.token_to_id("[UNK]")
+        self.bos_id = tokenizer.token_to_id("[BOS]")
+        self.eos_id = tokenizer.token_to_id("[EOS]")
+        self.mask_id = tokenizer.token_to_id("[MASK]")
+
+        # Identify special token IDs
+        self.special_token_ids = {
+            self.pad_id,
+            self.unk_id,
+            self.bos_id,
+            self.eos_id,
+            self.mask_id
+        }
+
+        # Vocabulary IDs available for random replacement
+        vocab_size = tokenizer.get_vocab_size()
+
+        self.regular_token_ids = [
+            token_id
+            for token_id in range(vocab_size)
+            if token_id not in self.special_token_ids
+        ]
+
+        # Load precomputed BPE token IDs
         self.stories = []
 
-        if not self.file_path.exists():
-            raise FileNotFoundError(
-                f"Dataset not found: {self.file_path}"
-            )
+        with open(data_file, "r", encoding="utf-8") as file:
 
-        with self.file_path.open("r", encoding="utf-8") as file:
-            for line_number, line in enumerate(file, start=1):
-                line = line.strip()
+            for line in file:
 
-                if not line:
+                if not line.strip():
                     continue
 
                 record = json.loads(line)
 
-                if isinstance(record, str):
-                    text = record
-                elif isinstance(record, dict):
-                    text = None
+                # Use existing token IDs from tokenization.py
+                self.stories.append(record["token_ids"])
 
-                    for field in (
-                        "text",
-                        "content",
-                        "sentence",
-                        "story",
-                        "document",
-                    ):
-                        if isinstance(record.get(field), str):
-                            text = record[field]
-                            break
-
-                    if text is None:
-                        continue
-                else:
-                    continue
-
-                self.stories.append(text)
-
-        print(f"Dataset loaded: {self.file_path}")
-        print(f"Total stories: {len(self.stories)}")
+        print("Total pre-tokenized stories loaded:", len(self.stories))
 
     def __len__(self):
+
         return len(self.stories)
 
+    # --------------------------------------------------
+    # 2. Apply MLM Masking Strategy
+    # --------------------------------------------------
+
     def __getitem__(self, index):
-        return self.stories[index]
 
+        # Retrieve precomputed BPE token IDs
+        token_ids = self.stories[index]
 
-class MLMMaskingCollator:
-    """
-    Implements the MLM masking procedure.
+      
 
-    Masking:
-        15% of regular tokens are selected.
-
-    Replacement:
-        80% -> MASK token
-        10% -> random vocabulary token
-        10% -> unchanged
-
-    Special tokens are never selected.
-    Unselected labels are -100.
-    """
-
-    def __init__(
-        self,
-        tokenizer,
-        special_token_ids,
-        mask_token_id,
-        pad_token_id,
-        vocab_size,
-        max_length=512,
-        masking_probability=0.15,
-        mask_replace_probability=0.80,
-        random_replace_probability=0.10,
-        seed=None,
-    ):
-        self.tokenizer = tokenizer
-        self.special_token_ids = set(special_token_ids)
-
-        self.mask_token_id = int(mask_token_id)
-        self.pad_token_id = int(pad_token_id)
-        self.vocab_size = int(vocab_size)
-        self.max_length = int(max_length)
-
-        self.masking_probability = masking_probability
-        self.mask_replace_probability = mask_replace_probability
-        self.random_replace_probability = random_replace_probability
-
-        self.random = random.Random(seed)
-
-        if self.vocab_size <= 0:
-            raise ValueError("vocab_size must be positive")
-
-        if self.max_length < 2:
-            raise ValueError("max_length must be at least 2")
-
-        if self.mask_token_id < 0:
-            raise ValueError("Invalid mask_token_id")
-
-        if self.mask_token_id >= self.vocab_size:
-            raise ValueError("MASK ID exceeds vocabulary size")
-
-        if not 0 <= self.masking_probability <= 1:
-            raise ValueError("masking_probability must be between 0 and 1")
-
-        if (
-            self.mask_replace_probability
-            + self.random_replace_probability
-            > 1
-        ):
-            raise ValueError("Replacement probabilities cannot exceed 1")
-
-    def encode_text(self, text):
-        """
-        Supports tokenizers exposing:
-            encode(text)
-        or:
-            tokenize(text) + token_to_id(token)
-        """
-
-        if hasattr(self.tokenizer, "encode"):
-            encoded = self.tokenizer.encode(text)
-
-            if hasattr(encoded, "ids"):
-                encoded = encoded.ids
-
-            if isinstance(encoded, dict):
-                encoded = encoded.get("input_ids")
-
-            if encoded is None:
-                raise ValueError("Tokenizer did not return token IDs")
-
-            if encoded and isinstance(encoded[0], list):
-                encoded = encoded[0]
-
-            return [int(token_id) for token_id in encoded]
-
-        if (
-            hasattr(self.tokenizer, "tokenize")
-            and hasattr(self.tokenizer, "token_to_id")
-        ):
-            tokens = self.tokenizer.tokenize(text)
-
-            return [
-                int(self.tokenizer.token_to_id(token))
-                for token in tokens
-            ]
-
-        raise TypeError(
-            "Tokenizer must provide encode() or "
-            "tokenize() and token_to_id()"
+        # Add BOS and EOS tokens
+        token_ids = (
+            [self.bos_id]
+            + token_ids
+            + [self.eos_id]
         )
 
-    def prepare_sequence(self, text):
-        """
-        Retrieves token IDs and adds BOS/EOS when configured.
+        input_ids = token_ids.copy()
 
-        The tokenizer should normally encode text without automatically
-        adding special tokens. If it already adds them, pass the
-        corresponding IDs in special_token_ids.
-        """
+        # Initialize labels with -100
+        labels = [-100] * len(token_ids)
 
-        token_ids = self.encode_text(text)
+        # Identify positions eligible for masking
+        candidate_positions = [
+            i
+            for i, token_id in enumerate(token_ids)
+            if token_id not in self.special_token_ids
+        ]
 
-        token_ids = token_ids[: self.max_length - 2]
+        # Select approximately 15% of eligible tokens
+        if candidate_positions:
 
-        bos_id = getattr(self.tokenizer, "bos_token_id", None)
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
-
-        if bos_id is not None:
-            token_ids.insert(0, int(bos_id))
-
-        if eos_id is not None:
-            token_ids.append(int(eos_id))
-
-        return token_ids[: self.max_length]
-
-    def mask_sequence(self, token_ids):
-        """
-        Creates masked input IDs and MLM labels.
-        """
-
-        original_ids = list(token_ids)
-        input_ids = list(token_ids)
-
-        labels = [-100] * len(input_ids)
-
-        candidate_positions = []
-
-        for position, token_id in enumerate(input_ids):
-            if token_id not in self.special_token_ids:
-                candidate_positions.append(position)
-
-        if not candidate_positions:
-            return input_ids, labels
-
-        number_to_mask = int(
-            len(candidate_positions)
-            * self.masking_probability
-        )
-
-        if self.masking_probability > 0:
-            number_to_mask = max(1, number_to_mask)
-
-        number_to_mask = min(
-            number_to_mask,
-            len(candidate_positions),
-        )
-
-        masked_positions = self.random.sample(
-            candidate_positions,
-            number_to_mask,
-        )
-
-        for position in masked_positions:
-            original_token_id = original_ids[position]
-
-            # Store the original token ID for prediction.
-            labels[position] = original_token_id
-
-            probability = self.random.random()
-
-            # 80%: replace with MASK token.
-            if probability < self.mask_replace_probability:
-                input_ids[position] = self.mask_token_id
-
-            # 10%: replace with a random vocabulary token.
-            elif (
-                probability
-                < self.mask_replace_probability
-                + self.random_replace_probability
-            ):
-                random_token_id = self.random.randrange(
-                    self.vocab_size
-                )
-
-                input_ids[position] = random_token_id
-
-            # Remaining 10%: keep the original token unchanged.
-
-        return input_ids, labels
-
-    def __call__(self, stories):
-        """
-        Processes multiple stories and returns a padded batch.
-        """
-
-        batch_input_ids = []
-        batch_labels = []
-        batch_attention_mask = []
-
-        for story in stories:
-            token_ids = self.prepare_sequence(story)
-
-            input_ids, labels = self.mask_sequence(token_ids)
-
-            attention_mask = [1] * len(input_ids)
-
-            padding_length = self.max_length - len(input_ids)
-
-            input_ids.extend(
-                [self.pad_token_id] * padding_length
+            num_to_mask = max(
+                1,
+                int(len(candidate_positions) * self.mask_probability)
             )
 
-            labels.extend([-100] * padding_length)
+            num_to_mask = min(
+                num_to_mask,
+                len(candidate_positions)
+            )
 
-            attention_mask.extend([0] * padding_length)
+            masked_positions = random.sample(
+                candidate_positions,
+                num_to_mask
+            )
 
-            batch_input_ids.append(input_ids)
-            batch_labels.append(labels)
-            batch_attention_mask.append(attention_mask)
+            for position in masked_positions:
 
-        result = {
-            "input_ids": batch_input_ids,
-            "labels": batch_labels,
-            "attention_mask": batch_attention_mask,
+                original_token = token_ids[position]
+
+                # Store original token as prediction target
+                labels[position] = original_token
+
+                probability = random.random()
+
+                # 80%: Replace with [MASK]
+                if probability < 0.80:
+
+                    input_ids[position] = self.mask_id
+
+                # 10%: Replace with random vocabulary token
+                elif probability < 0.90:
+
+                    input_ids[position] = random.choice(
+                        self.regular_token_ids
+                    )
+
+                # 10%: Keep original token unchanged
+                else:
+
+                    input_ids[position] = original_token
+
+        return {
+            "input_ids": torch.tensor(
+                input_ids,
+                dtype=torch.long
+            ),
+
+            "labels": torch.tensor(
+                labels,
+                dtype=torch.long
+            )
         }
 
-        if torch is not None:
-            result = {
-                key: torch.tensor(value, dtype=torch.long)
-                for key, value in result.items()
-            }
 
-        return result
+# --------------------------------------------------
+# 3. MLM Data Collator
+# --------------------------------------------------
+
+class MLMCollator:
+
+    def __init__(self, pad_token_id):
+
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, batch):
+
+        # Find maximum sequence length in the batch
+        max_len = max(
+            len(item["input_ids"])
+            for item in batch
+        )
+
+        batch_size = len(batch)
+
+        # Initialize padded tensors
+        input_ids = torch.full(
+            (batch_size, max_len),
+            self.pad_token_id,
+            dtype=torch.long
+        )
+
+        labels = torch.full(
+            (batch_size, max_len),
+            -100,
+            dtype=torch.long
+        )
+
+        attention_mask = torch.zeros(
+            (batch_size, max_len),
+            dtype=torch.long
+        )
+
+        # Copy individual sequences into batch tensors
+        for i, item in enumerate(batch):
+
+            seq_len = len(item["input_ids"])
+
+            input_ids[i, :seq_len] = item["input_ids"]
+
+            labels[i, :seq_len] = item["labels"]
+
+            attention_mask[i, :seq_len] = 1
+
+        return {
+            "input_ids": input_ids,
+            "labels": labels,
+            "attention_mask": attention_mask
+        }
 
 
-def load_jsonl_texts(file_path):
-    """
-    Convenience function to retrieve text records.
-    """
-
-    dataset = MLMDataset(file_path)
-
-    return dataset.stories
-
+# --------------------------------------------------
+# 4. Test MLM Dataset
+# --------------------------------------------------
 
 if __name__ == "__main__":
-    print("MLM module loaded successfully.")
-    print("Use MLMDataset and MLMMaskingCollator in your training code.")
+
+    # Locate MODEL directory
+    MODEL_DIR = Path(__file__).resolve().parents[1]
+
+    # Locate trained BPE tokenizer
+    TOKENIZER_FILE = (
+        MODEL_DIR
+        / "TOKENIZATION"
+        / "output"
+        / "bpe_tokenizer.json"
+    )
+
+    # Locate pre-tokenized data
+    TOKENIZED_FILE = (
+        MODEL_DIR
+        / "TOKENIZATION"
+        / "output"
+        / "tokenized_data.jsonl"
+    )
+
+    # Load BPE tokenizer
+    tokenizer = Tokenizer.from_file(
+        str(TOKENIZER_FILE)
+    )
+
+    print("Vocabulary Size:", tokenizer.get_vocab_size())
+
+    # Create MLM Dataset
+    dataset = MLMDataset(
+        data_file=TOKENIZED_FILE,
+        tokenizer=tokenizer,
+        max_seq_len=256,
+        mask_probability=0.15
+    )
+
+    # Create DataLoader
+    collator = MLMCollator(
+        pad_token_id=tokenizer.token_to_id("[PAD]")
+    )
+
+    dataloader = DataLoader(
+        dataset,
+        batch_size=2,
+        shuffle=True,
+        collate_fn=collator
+    )
+
+    # Get one batch
+    batch = next(iter(dataloader))
+
+    input_ids = batch["input_ids"]
+    labels = batch["labels"]
+    attention_mask = batch["attention_mask"]
+
+    # Count selected masked positions
+    masked_positions = (labels != -100)
+
+    print("\n----- MLM DATASET TEST -----")
+
+    print("Input IDs Shape:", input_ids.shape)
+    print("Labels Shape:", labels.shape)
+    print("Attention Mask Shape:", attention_mask.shape)
+
+    print(
+        "Number of Selected Mask Positions:",
+        masked_positions.sum().item()
+    )
+
+    # Display one example after masking
+    print("\nInput Tokens After Masking:")
+
+    print(
+        tokenizer.decode(
+            input_ids[0].tolist(),
+            skip_special_tokens=False
+        )
+    )
+
+    # Display original target tokens at selected positions
+    print("\nTarget Tokens at Selected Positions:")
+
+    target_ids = labels[0][labels[0] != -100].tolist()
+
+    print(
+        tokenizer.decode(
+            target_ids,
+            skip_special_tokens=False
+        )
+    )
+
+    print("\nMLM Dataset Test Completed Successfully!")
+
