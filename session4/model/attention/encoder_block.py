@@ -3,9 +3,9 @@ import torch.nn as nn
 from pathlib import Path
 
 # Imports for running this file directly from the attention folder
-from multi_head_attention1 import MultiHeadSelfAttention
-from feed_forward import FeedForward
-from add_norm import AddNorm
+from .multi_head_attention1 import MultiHeadSelfAttention
+from .feed_forward import FeedForward
+from .add_norm import AddNorm
 
 
 class TransformerEncoderBlock(nn.Module):
