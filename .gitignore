@@ -16,3 +16,6 @@ session5/word2vec_stories.model*
 
 session4/model/tokenization/output/tokenized_data.jsonl
 session4/model/embeddings/output/
+
+session4/model/encoder_only/checkpoints/
+session4/model/tokenization/output/validation_tokenized_data.jsonl
